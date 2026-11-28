@@ -1238,7 +1238,7 @@ class LivePhotoUnlockHook : XposedModule() {
 
     /**
      * 回收微信自 fork 出来的同名副本。
-     * 检测双路径：/proc/self/task/*/children（内核直接记录本进程各线程 fork 的子进程，绕开 /proc 隐藏过滤）
+     * 检测双路径：/proc/self/task 下的 children（内核直接记录本进程各线程 fork 的子进程，绕开 /proc 隐藏过滤）
      * + /proc 列表兜底。只杀超出 FORK_CHILD_MAX 的最老那批，刚 fork 的临时子进程不碰。
      */
     private fun reapForkChildren() {
@@ -1289,30 +1289,35 @@ class LivePhotoUnlockHook : XposedModule() {
         val uptime = runCatching {
             File("/proc/uptime").readText().trim().split(Regex("\\s+"))[0].toDouble()
         }.getOrElse { -1.0 }
-        data class Kid(val pid: Int, val age: Double)
-        val kids = all.map { pid ->
+        val kids = ArrayList<Pair<Int, Double>>()
+        for (pid in all) {
             val age = runCatching {
                 val stat = File("/proc/$pid/stat").readText()
                 val rest = stat.substring(stat.indexOf(')') + 1).trim().split(Regex("\\s+"))
                 val st = rest.getOrNull(19)?.toLongOrNull() ?: -1L
                 if (uptime > 0 && st > 0) uptime - st / 100.0 else -1.0
             }.getOrElse { -1.0 }
-            Kid(pid, age)
+            kids.add(Pair(pid, age))
         }
-        val mature = kids.filter { it.age < 0 || it.age >= FORK_CHILD_MIN_AGE_SEC }
-        val sorted = mature.sortedByDescending { it.age }
-        val excess = sorted.drop(FORK_CHILD_MAX)
-        for (c in excess) {
+        val mature = ArrayList<Pair<Int, Double>>()
+        for ((pid, age) in kids) {
+            if (age < 0 || age >= FORK_CHILD_MIN_AGE_SEC) mature.add(Pair(pid, age))
+        }
+        mature.sortWith(compareByDescending { it.second })
+        var killed = 0
+        for (i in FORK_CHILD_MAX until mature.size) {
+            val (pid, age) = mature[i]
             try {
-                Process.killProcess(c.pid)
-                log(Log.INFO, TAG, "fork reaper killed pid=${c.pid} age=${c.age.toInt()}s")
+                Process.killProcess(pid)
+                killed++
+                log(Log.INFO, TAG, "fork reaper killed pid=$pid age=${age.toInt()}s")
             } catch (t: Throwable) {
-                log(Log.WARN, TAG, "fork reaper kill failed pid=${c.pid}", t)
+                log(Log.WARN, TAG, "fork reaper kill failed pid=$pid", t)
             }
         }
         log(
             Log.INFO, TAG,
-            "fork reaper: task-children=${taskChildren.size} proc=${procChildren.size} total=${all.size} mature=${mature.size} killed=${excess.size}"
+            "fork reaper: task-children=${taskChildren.size} proc=${procChildren.size} total=${all.size} mature=${mature.size} killed=$killed"
         )
     }
 
