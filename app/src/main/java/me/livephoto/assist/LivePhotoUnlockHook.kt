@@ -1215,65 +1215,78 @@ class LivePhotoUnlockHook : XposedModule() {
 
     // ==================== fork 副本回收（微信自 fork 同名子进程堆积 → 内存膨胀） ====================
 
-    /** 启动 fork 副本回收器：60 秒后开始第一轮，之后每 FORK_REAPER_INTERVAL_MS 一轮 */
+    /** 启动 fork 副本回收器：跑在独立后台线程，主线程卡死（副本死锁的诱因）也不影响回收 */
     private fun scheduleForkReaper() {
-        android.os.Handler(android.os.Looper.getMainLooper())
-            .postDelayed({ reapForkChildren() }, 60_000L)
+        val t = Thread({
+            try {
+                Thread.sleep(60_000L)
+                while (true) {
+                    try {
+                        reapForkChildren()
+                    } catch (t: Throwable) {
+                        log(Log.WARN, TAG, "fork reaper loop error", t)
+                    }
+                    Thread.sleep(FORK_REAPER_INTERVAL_MS)
+                }
+            } catch (t: Throwable) {
+                log(Log.WARN, TAG, "fork reaper thread died", t)
+            }
+        }, "LPU-ForkReaper")
+        t.isDaemon = true
+        t.start()
     }
 
     /**
      * 回收微信自 fork 出来的同名副本（进程名仍是 com.tencent.mm、父进程是本主进程）。
-     * 规则：只动「存活超过 FORK_CHILD_MIN_AGE_SEC」的副本，且只杀超出 FORK_CHILD_MAX 的最老那批；
-     * 刚 fork 的临时子进程（崩溃转储等）与最新保留数不受影响。每杀一个都打日志。
+     * 规则：只动「存活超过 FORK_CHILD_MIN_AGE_SEC」的副本，且只杀超出 FORK_CHILD_MAX 的最老那批。
      */
     private fun reapForkChildren() {
-        val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        if (!isMainPid()) {
-            handler.postDelayed({ reapForkChildren() }, FORK_REAPER_INTERVAL_MS)
+        if (!isMainPid()) return
+        val myPid = Process.myPid()
+        val procDir = File("/proc")
+        val entries = procDir.listFiles()
+        if (entries == null || entries.isEmpty()) {
+            log(Log.WARN, TAG, "fork reaper: /proc listing empty (restricted?)")
             return
         }
-        val myPid = Process.myPid()
-        try {
-            val uptime = runCatching {
-                File("/proc/uptime").readText().trim().split(Regex("\\s+"))[0].toDouble()
-            }.getOrElse { -1.0 }
-            data class Child(val pid: Int, val ageSec: Double)
-            val children = ArrayList<Child>()
-            val procDir = File("/proc")
-            for (f in procDir.listFiles() ?: emptyArray()) {
-                if (!f.isDirectory) continue
-                val pid = f.name.toIntOrNull() ?: continue
-                if (pid == myPid) continue
-                val stat = runCatching { f.resolve("stat").readText() }.getOrNull() ?: continue
-                val lp = stat.indexOf('(')
-                val rp = stat.indexOf(')')
-                if (lp < 0 || rp < 0) continue
-                val comm = stat.substring(lp + 1, rp)
-                val rest = stat.substring(rp + 1).trim().split(Regex("\\s+"))
-                // rest[0]=state(字段3) rest[1]=ppid(字段4) rest[19]=starttime(字段22)
-                val ppid = rest.getOrNull(1)?.toIntOrNull() ?: continue
-                val starttime = rest.getOrNull(19)?.toLongOrNull() ?: continue
-                if (comm != PKG_WECHAT || ppid != myPid) continue
-                val ageSec = if (uptime > 0) uptime - starttime / 100.0 else -1.0
-                if (ageSec >= FORK_CHILD_MIN_AGE_SEC) children.add(Child(pid, ageSec))
-            }
-            val sorted = children.sortedByDescending { it.ageSec }
-            val excess = sorted.drop(FORK_CHILD_MAX)
-            for (c in excess) {
-                try {
-                    Process.killProcess(c.pid)
-                    log(Log.INFO, TAG, "fork reaper killed child pid=${c.pid} age=${c.ageSec.toInt()}s")
-                } catch (t: Throwable) {
-                    log(Log.WARN, TAG, "fork reaper kill failed pid=${c.pid}", t)
-                }
-            }
-            if (children.isNotEmpty()) {
-                log(Log.INFO, TAG, "fork reaper scan: mature=${children.size} killed=${excess.size}")
-            }
-        } catch (t: Throwable) {
-            log(Log.WARN, TAG, "fork reaper scan failed", t)
+        data class Child(val pid: Int, val ageSec: Double)
+        val children = ArrayList<Child>()
+        val uptime = runCatching {
+            File("/proc/uptime").readText().trim().split(Regex("\\s+"))[0].toDouble()
+        }.getOrElse { -1.0 }
+        for (f in entries) {
+            if (!f.isDirectory) continue
+            val pid = f.name.toIntOrNull() ?: continue
+            if (pid == myPid) continue
+            val stat = runCatching { f.resolve("stat").readText() }.getOrNull() ?: continue
+            val lp = stat.indexOf('(')
+            val rp = stat.indexOf(')')
+            if (lp < 0 || rp < 0) continue
+            val comm = stat.substring(lp + 1, rp)
+            val cmdline = runCatching { f.resolve("cmdline").readText() }.getOrElse { "" }
+            // 主信号 comm（fork 会继承）；cmdline 作兜底
+            if (comm != PKG_WECHAT && !cmdline.startsWith(PKG_WECHAT)) continue
+            val rest = stat.substring(rp + 1).trim().split(Regex("\\s+"))
+            // rest[0]=state(字段3) rest[1]=ppid(字段4) rest[19]=starttime(字段22)
+            val ppid = rest.getOrNull(1)?.toIntOrNull() ?: continue
+            if (ppid != myPid) continue
+            val starttime = rest.getOrNull(19)?.toLongOrNull() ?: continue
+            val ageSec = if (uptime > 0) uptime - starttime / 100.0 else -1.0
+            children.add(Child(pid, ageSec))
         }
-        handler.postDelayed({ reapForkChildren() }, FORK_REAPER_INTERVAL_MS)
+        val mature = children.filter { it.ageSec < 0 || it.ageSec >= FORK_CHILD_MIN_AGE_SEC }
+        val sorted = mature.sortedByDescending { it.ageSec }
+        val excess = sorted.drop(FORK_CHILD_MAX)
+        for (c in excess) {
+            try {
+                Process.killProcess(c.pid)
+                log(Log.INFO, TAG, "fork reaper killed pid=${c.pid} age=${c.ageSec.toInt()}s")
+            } catch (t: Throwable) {
+                log(Log.WARN, TAG, "fork reaper kill failed pid=${c.pid}", t)
+            }
+        }
+        // 每轮都打一条诊断日志：total=同名副本数 mature=成熟数 killed=本轮击杀数
+        log(Log.INFO, TAG, "fork reaper: total=${children.size} mature=${mature.size} killed=${excess.size}")
     }
 
     // ==================== 反射 MMKV 工具 ====================
