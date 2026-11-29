@@ -81,7 +81,6 @@ class LivePhotoUnlockHook : XposedModule() {
                             sAppContext = app.baseContext ?: app.applicationContext
                             registerAllHooks(app.classLoader)
                             scheduleConfigWrites()
-                            scheduleForkReaper()
                         } catch (t: Throwable) {
                             log(Log.ERROR, TAG, "appOnCreate failed", t)
                         }
@@ -592,6 +591,35 @@ class LivePhotoUnlockHook : XposedModule() {
             log(Log.INFO, TAG, "Android 17 Intent parcelable sanitizer hooked")
         } catch (t: Throwable) {
             log(Log.WARN, TAG, "parcelable sanitizer hook setup failed", t)
+        }
+
+        // ----- 阻断 Matrix 内存分析的裸 fork（主进程复制/内存膨胀的真正根因） -----
+        // libmatrix_mem_util.so 的 forkDump/forkAnalyze/forkDumpAndAnalyze 会 fork 当前进程做堆转储分析；
+        // ART 挂起符号缺失时裸 fork（"SuspendVM symbol not found, fork without suspend"），
+        // 子进程不 exec、继承死锁的锁 → 卡死在 futex 的同名 com.tencent.mm 副本越积越多（每个 ~475MB）。
+        // 拦截这些静态 native 方法并返回 -1（无任务）：调用方按「>0 才 waitTask」跳过，不再产生 fork 副本。
+        try {
+            val mu = Class.forName("com.tencent.matrix.resource.MemoryUtil", false, loader)
+            var blocked = 0
+            for (name in arrayOf("forkDump", "forkAnalyze", "forkDumpAndAnalyze", "nativeForkAnalyzeV2")) {
+                val m = mu.declaredMethods.firstOrNull {
+                    it.name == name && it.returnType == Int::class.javaPrimitiveType
+                }
+                if (m != null) {
+                    hook(m).setPriority(PRIORITY_HIGHEST).intercept { _ ->
+                        log(Log.INFO, TAG, "matrix fork blocked: MemoryUtil.$name")
+                        -1
+                    }
+                    blocked++
+                }
+            }
+            if (blocked > 0) {
+                log(Log.INFO, TAG, "matrix fork guard installed ($blocked methods blocked)")
+            } else {
+                log(Log.WARN, TAG, "matrix fork guard: MemoryUtil fork methods not found (version changed?)")
+            }
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "matrix fork guard setup failed", t)
         }
 
         // ----- MMKV.initialize / mmkvWithID 钩子（补丁版 MMKV） -----
@@ -1213,114 +1241,6 @@ class LivePhotoUnlockHook : XposedModule() {
         // G6 配置在下次自然重启微信时生效
     }
 
-    // ==================== fork 副本回收（微信自 fork 同名子进程堆积 → 内存膨胀） ====================
-
-    /** 启动 fork 副本回收器：跑在独立后台线程，主线程卡死（副本死锁的诱因）也不影响回收 */
-    private fun scheduleForkReaper() {
-        val t = Thread({
-            try {
-                Thread.sleep(60_000L)
-                while (true) {
-                    try {
-                        reapForkChildren()
-                    } catch (t: Throwable) {
-                        log(Log.WARN, TAG, "fork reaper loop error", t)
-                    }
-                    Thread.sleep(FORK_REAPER_INTERVAL_MS)
-                }
-            } catch (t: Throwable) {
-                log(Log.WARN, TAG, "fork reaper thread died", t)
-            }
-        }, "LPU-ForkReaper")
-        t.isDaemon = true
-        t.start()
-    }
-
-    /**
-     * 回收微信自 fork 出来的同名副本。
-     * 检测双路径：/proc/self/task 下的 children（内核直接记录本进程各线程 fork 的子进程，绕开 /proc 隐藏过滤）
-     * + /proc 列表兜底。只杀超出 FORK_CHILD_MAX 的最老那批，刚 fork 的临时子进程不碰。
-     */
-    private fun reapForkChildren() {
-        if (!isMainPid()) return
-        val myPid = Process.myPid()
-
-        // 路径 1：/proc/self/task/<tid>/children —— 内核记录的本进程 fork 子进程 pid
-        val taskChildren = LinkedHashSet<Int>()
-        try {
-            val taskDir = File("/proc/self/task")
-            for (t in taskDir.listFiles() ?: emptyArray()) {
-                val txt = runCatching { t.resolve("children").readText().trim() }.getOrNull() ?: continue
-                for (tok in txt.split(Regex("\\s+"))) {
-                    val p = tok.toIntOrNull() ?: continue
-                    if (p > 0 && p != myPid) taskChildren.add(p)
-                }
-            }
-        } catch (t: Throwable) {
-            log(Log.WARN, TAG, "fork reaper: task/children enumeration failed", t)
-        }
-
-        // 路径 2：/proc 列表兜底（旧逻辑，可能被安卓隐藏）
-        val procChildren = HashSet<Int>()
-        try {
-            for (f in File("/proc").listFiles() ?: emptyArray()) {
-                if (!f.isDirectory) continue
-                val pid = f.name.toIntOrNull() ?: continue
-                if (pid == myPid) continue
-                val stat = runCatching { f.resolve("stat").readText() }.getOrNull() ?: continue
-                val lp = stat.indexOf('(')
-                val rp = stat.indexOf(')')
-                if (lp < 0 || rp < 0) continue
-                val comm = stat.substring(lp + 1, rp)
-                val cmdline = runCatching { f.resolve("cmdline").readText() }.getOrElse { "" }
-                if (comm != PKG_WECHAT && !cmdline.startsWith(PKG_WECHAT)) continue
-                val rest = stat.substring(rp + 1).trim().split(Regex("\\s+"))
-                if (rest.getOrNull(1)?.toIntOrNull() == myPid) procChildren.add(pid)
-            }
-        } catch (t: Throwable) {
-            log(Log.WARN, TAG, "fork reaper: /proc scan failed", t)
-        }
-
-        val all = LinkedHashSet<Int>()
-        all.addAll(taskChildren)
-        all.addAll(procChildren)
-
-        // 年龄尽力而为：读不到 /proc/<pid>/stat 就当成熟（仍可杀）
-        val uptime = runCatching {
-            File("/proc/uptime").readText().trim().split(Regex("\\s+"))[0].toDouble()
-        }.getOrElse { -1.0 }
-        val kids = ArrayList<Pair<Int, Double>>()
-        for (pid in all) {
-            val age = runCatching {
-                val stat = File("/proc/$pid/stat").readText()
-                val rest = stat.substring(stat.indexOf(')') + 1).trim().split(Regex("\\s+"))
-                val st = rest.getOrNull(19)?.toLongOrNull() ?: -1L
-                if (uptime > 0 && st > 0) uptime - st / 100.0 else -1.0
-            }.getOrElse { -1.0 }
-            kids.add(Pair(pid, age))
-        }
-        val mature = ArrayList<Pair<Int, Double>>()
-        for ((pid, age) in kids) {
-            if (age < 0 || age >= FORK_CHILD_MIN_AGE_SEC) mature.add(Pair(pid, age))
-        }
-        mature.sortWith(compareByDescending { it.second })
-        var killed = 0
-        for (i in FORK_CHILD_MAX until mature.size) {
-            val (pid, age) = mature[i]
-            try {
-                Process.killProcess(pid)
-                killed++
-                log(Log.INFO, TAG, "fork reaper killed pid=$pid age=${age.toInt()}s")
-            } catch (t: Throwable) {
-                log(Log.WARN, TAG, "fork reaper kill failed pid=$pid", t)
-            }
-        }
-        log(
-            Log.INFO, TAG,
-            "fork reaper: task-children=${taskChildren.size} proc=${procChildren.size} total=${all.size} mature=${mature.size} killed=$killed"
-        )
-    }
-
     // ==================== 反射 MMKV 工具 ====================
 
     /** 正在我们的 mmkv() 里调 initialize（防止 initialize hook 里的 attemptConfigWrites 递归） */
@@ -1503,15 +1423,6 @@ class LivePhotoUnlockHook : XposedModule() {
 
         /** MMKV 实例缓存上限（条） */
         private const val MAX_MMKV_CACHE = 32
-
-        /** fork 副本回收：扫描间隔（毫秒） */
-        private const val FORK_REAPER_INTERVAL_MS = 180_000L
-
-        /** fork 副本回收：只回收存活超过该时长的副本（秒），避免误杀刚 fork 的临时子进程 */
-        private const val FORK_CHILD_MIN_AGE_SEC = 60.0
-
-        /** fork 副本回收：允许保留的最新同名副本数（超出部分按最老优先回收） */
-        private const val FORK_CHILD_MAX = 2
 
         private const val VAL_BASE64_ONE = "MQ=="
 
