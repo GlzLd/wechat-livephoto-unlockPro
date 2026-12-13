@@ -622,6 +622,26 @@ class LivePhotoUnlockHook : XposedModule() {
             log(Log.WARN, TAG, "matrix fork guard setup failed", t)
         }
 
+        // ----- 12 月安全更新后 h264 硬解回归的绕过：把坏掉的 Exynos 解码器重定向到软件解码 -----
+        // 症状：视频预览/发送一直卡加载。日志：CCodecConfig query failed (BAD_INDEX)、
+        // setOutputSurface 失败 (BAD_INDEX)、会话刚建即弃——系统 codec2 与 Exynos 组件不兼容（非模块问题）。
+        // 把 c2.exynos.h264.decoder（含 OMX 别名）重定向到平台软件解码器，预览与发送即可恢复。
+        try {
+            val mcc = android.media.MediaCodec::class.java.getMethod("createByCodecName", String::class.java)
+            hook(mcc).setPriority(PRIORITY_HIGHEST).intercept { chain ->
+                val name = chain.getArgs()[0] as? String ?: ""
+                if (name == "c2.exynos.h264.decoder" || name == "OMX.Exynos.avc.decoder") {
+                    log(Log.INFO, TAG, "codec redirect: $name -> $CODEC_FALLBACK_DECODER")
+                    // 以目标名重建；第二次进入不命中条件，正常 proceed（不会死递归）
+                    return@intercept android.media.MediaCodec.createByCodecName(CODEC_FALLBACK_DECODER)
+                }
+                chain.proceed()
+            }
+            log(Log.INFO, TAG, "codec redirect hook installed (h264 -> $CODEC_FALLBACK_DECODER)")
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "codec redirect hook setup failed", t)
+        }
+
         // ----- MMKV.initialize / mmkvWithID 钩子（补丁版 MMKV） -----
         try {
             val mmkvCls = Class.forName(MMKV_CLASS, false, loader)
@@ -1423,6 +1443,9 @@ class LivePhotoUnlockHook : XposedModule() {
 
         /** MMKV 实例缓存上限（条） */
         private const val MAX_MMKV_CACHE = 32
+
+        /** 12 月安全更新后 Exynos h264 硬解坏掉的兜底：平台软件解码器（保证存在） */
+        private const val CODEC_FALLBACK_DECODER = "c2.android.avc.decoder"
 
         private const val VAL_BASE64_ONE = "MQ=="
 
